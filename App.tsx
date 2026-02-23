@@ -1,585 +1,247 @@
 import React, { useState, useEffect } from 'react';
-import { StyleSheet, Text, View, TextInput, Button, ScrollView, ActivityIndicator, Platform, SafeAreaView, KeyboardAvoidingView, Alert, TouchableOpacity, Modal, FlatList, Slider } from 'react-native';
+import {
+  StyleSheet, Text, View, TextInput, ScrollView,
+  ActivityIndicator, SafeAreaView, TouchableOpacity,
+  Alert, FlatList, Modal,
+} from 'react-native';
+import Slider from '@react-native-community/slider';
 import { StatusBar } from 'expo-status-bar';
-import * as FileSystem from 'expo-file-system';
 import { Audio } from 'expo-av';
-import { VOICES } from './kokoro/voices';
 import KokoroOnnx from './kokoro/kokoroOnnx';
-import { MODELS, downloadModel, isModelDownloaded, getDownloadedModels, deleteModel } from './kokoro/models';
+import { MODELS, downloadModel, getDownloadedModels } from './kokoro/models';
+import { speakNotification, dryRun } from './src/services/EcholibriumBridge';
+import { VoiceProfile, PRESET_VOICES } from './src/services/EcholibriumEngine';
+import { DEFAULT_CUSTOMIZATION } from './src/services/AudioDSP';
+import { analyzeMood } from './src/services/MoodAnalyzer';
 
-// Default model
 const DEFAULT_MODEL_ID = 'model_q8f16.onnx';
 
+const MOOD_COLORS: Record<string, string> = {
+  joyful: '#FFD700', urgent: '#FF4444', warm: '#FF8C69', sad: '#6B8EC4',
+  formal: '#8B8B8B', casual: '#7BC67E', sarcastic: '#B87BDB', neutral: '#CCCCCC',
+};
+const MOOD_EMOJI: Record<string, string> = {
+  joyful: '😊', urgent: '🚨', warm: '💛', sad: '😢',
+  formal: '👔', casual: '😎', sarcastic: '😏', neutral: '😐',
+};
+
 export default function App() {
-  const [text, setText] = useState("Hello, this is a test of the Kokoro text to speech system running on Expo with ONNX Runtime.");
-  const [isLoading, setIsLoading] = useState(false);
-  const [isModelLoading, setIsModelLoading] = useState(true);
-  const [progress, setProgress] = useState(0);
-  const [loadingMessage, setLoadingMessage] = useState('Loading TTS Model...');
-  const [availableVoices, setAvailableVoices] = useState<string[]>(Object.keys(VOICES));
-  const [selectedVoice, setSelectedVoice] = useState<string>("af_heart");
-  const [error, setError] = useState<string | null>(null);
-  const [speed, setSpeed] = useState(1.0);
-  const [sound, setSound] = useState<Audio.Sound | null>(null);
-  const [isModelDownloaded, setIsModelDownloaded] = useState(false);
+  const [isModelReady, setIsModelReady] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
-  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
-  const [isModelInitialized, setIsModelInitialized] = useState(false);
-  const [isVoiceDownloading, setIsVoiceDownloading] = useState(false);
-  const [downloadedVoices, setDownloadedVoices] = useState<Set<string>>(new Set());
-  const [downloadedModels, setDownloadedModels] = useState<string[]>([]);
-  const [selectedModelId, setSelectedModelId] = useState<string>(DEFAULT_MODEL_ID);
-  const [showModelSelector, setShowModelSelector] = useState(false);
-  const [currentModelId, setCurrentModelId] = useState<string | null>(null);
-  const [isStreaming, setIsStreaming] = useState(false);
-  const [tokensPerSecond, setTokensPerSecond] = useState(0);
-  const [streamProgress, setStreamProgress] = useState(0);
-  const [streamDuration, setStreamDuration] = useState(0);
-  const [streamPosition, setStreamPosition] = useState(0);
-  const [timeToFirstToken, setTimeToFirstToken] = useState(0);
-  const [streamingPhonemes, setStreamingPhonemes] = useState("");
+  const [statusMessage, setStatusMessage] = useState('Checking model...');
+  const [selectedPreset, setSelectedPreset] = useState(0);
+  const [currentVoice, setCurrentVoice] = useState<VoiceProfile>(PRESET_VOICES[0]);
+  const [showVoicePicker, setShowVoicePicker] = useState(false);
+  const [showDesigner, setShowDesigner] = useState(false);
+  const [pitchShift, setPitchShift] = useState(0);
+  const [breathiness, setBreathiness] = useState(0);
+  const [warmth, setWarmth] = useState(0);
+  const [presence, setPresence] = useState(0);
+  const [speed, setSpeed] = useState(1.0);
+  const [text, setText] = useState("You just got accepted! Congratulations! 🎉");
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [currentSound, setCurrentSound] = useState<Audio.Sound | null>(null);
+  const [moodLabel, setMoodLabel] = useState('');
+  const [processedText, setProcessedText] = useState('');
+  const [lastStats, setLastStats] = useState('');
 
-  // Check if model is already downloaded
   useEffect(() => {
-    checkDownloadedModels();
-    checkDownloadedVoices();
+    setupAudioAndModel();
+    return () => { if (currentSound) currentSound.unloadAsync(); };
   }, []);
 
-  // Initialize audio
+  const setupAudioAndModel = async () => {
+    await Audio.setAudioModeAsync({
+      allowsRecordingIOS: false, playsInSilentModeIOS: true,
+      staysActiveInBackground: true, shouldDuckAndroid: true,
+    });
+    const downloaded = await getDownloadedModels();
+    if (downloaded.includes(DEFAULT_MODEL_ID)) {
+      await initModel();
+    } else {
+      setStatusMessage('Model not downloaded. Tap to download (~86MB)');
+    }
+  };
+
+  const downloadAndInit = async () => {
+    setIsDownloading(true);
+    setStatusMessage('Downloading model...');
+    try {
+      const success = await downloadModel(DEFAULT_MODEL_ID, ((p: number) => {
+        setDownloadProgress(p);
+        setStatusMessage(`Downloading... ${Math.round(p * 100)}%`);
+      }) as any);
+      if (success) { await initModel(); }
+      else { setStatusMessage('Download failed. Tap to retry.'); setIsDownloading(false); }
+    } catch (_err) { setStatusMessage('Download failed. Tap to retry.'); setIsDownloading(false); }
+  };
+
+  const initModel = async () => {
+    setStatusMessage('Loading model...');
+    const success = await KokoroOnnx.loadModel(DEFAULT_MODEL_ID);
+    if (success) { setIsModelReady(true); setStatusMessage('Ready'); }
+    else { setStatusMessage('Model failed to load. Try restarting.'); }
+    setIsDownloading(false);
+  };
+
   useEffect(() => {
-    async function setupAudio() {
-      await Audio.setAudioModeAsync({
-        allowsRecordingIOS: false,
-        playsInSilentModeIOS: true,
-        staysActiveInBackground: false,
-        shouldDuckAndroid: true,
-      });
+    if (text.length > 0) {
+      const mood = analyzeMood(text);
+      setMoodLabel(`${MOOD_EMOJI[mood.mood] || ''} ${mood.mood}`);
+      const dry = dryRun(text, currentVoice);
+      setProcessedText(dry.processedText);
     }
-    
-    setupAudio();
-    
-    return () => {
-      // Clean up sound when component unmounts
-      if (sound) {
-        sound.unloadAsync();
-      }
-    };
-  }, []);
+  }, [text, currentVoice]);
 
-  // Initialize model when downloaded
   useEffect(() => {
-    if (downloadedModels.length > 0 && !isModelInitialized) {
-      initializeModel(selectedModelId);
-    }
-  }, [downloadedModels]);
+    setCurrentVoice(prev => ({
+      ...prev,
+      customization: { ...prev.customization, pitchShift, breathiness, warmth, presence, speed },
+    }));
+  }, [pitchShift, breathiness, warmth, presence, speed]);
 
-  const checkDownloadedModels = async () => {
-    try {
-      const models = await getDownloadedModels();
-      setDownloadedModels(models);
-      
-      if (models.length > 0) {
-        // If the default model is downloaded, select it
-        if (models.includes(DEFAULT_MODEL_ID)) {
-          setSelectedModelId(DEFAULT_MODEL_ID);
-        } else {
-          // Otherwise select the first downloaded model
-          setSelectedModelId(models[0]);
-        }
-        setIsModelDownloaded(true);
-      } else {
-        setIsModelDownloaded(false);
-      }
-    } catch (err) {
-      console.error('Error checking downloaded models:', err);
-      setError('Error checking downloaded models');
-    }
+  const selectPreset = (index: number) => {
+    const preset = PRESET_VOICES[index];
+    setSelectedPreset(index);
+    setCurrentVoice(preset);
+    setPitchShift(preset.customization.pitchShift);
+    setBreathiness(preset.customization.breathiness);
+    setWarmth(preset.customization.warmth);
+    setPresence(preset.customization.presence);
+    setSpeed(preset.customization.speed);
+    setShowVoicePicker(false);
   };
 
-  const checkDownloadedVoices = async () => {
+  const handleSpeak = async () => {
+    if (!isModelReady || isSpeaking) return;
+    if (currentSound) { await currentSound.unloadAsync(); setCurrentSound(null); }
+    setIsSpeaking(true);
     try {
-      const voiceDirPath = `${FileSystem.documentDirectory}voices`;
-      const dirInfo = await FileSystem.getInfoAsync(voiceDirPath);
-      
-      if (!dirInfo.exists) {
-        return;
-      }
-      
-      const voiceFiles = await FileSystem.readDirectoryAsync(voiceDirPath);
-      const voices = new Set<string>();
-      
-      voiceFiles.forEach(file => {
-        if (file.endsWith('.bin')) {
-          const voiceId = file.replace('.bin', '');
-          voices.add(voiceId);
-        }
+      const result = await speakNotification(text, currentVoice);
+      setCurrentSound(result.sound);
+      setLastStats(`${result.synthesis.mood.mood} mood · ${result.synthesis.effectiveSpeed.toFixed(1)}x speed · ${result.tokensPerSecond.toFixed(0)} tok/s · ${result.processingTimeMs}ms`);
+      result.sound.setOnPlaybackStatusUpdate((status: any) => {
+        if (status.isLoaded && status.didJustFinish) setIsSpeaking(false);
       });
-      
-      setDownloadedVoices(voices);
-      console.log('Downloaded voices:', voices);
     } catch (err) {
-      console.error('Error checking downloaded voices:', err);
+      console.error('Speech error:', err);
+      Alert.alert('Error', 'Failed to generate speech. Make sure a voice is downloaded.');
+      setIsSpeaking(false);
     }
   };
 
-  const downloadSelectedModel = async () => {
-    if (isDownloading) {
-      return;
-    }
-
-    try {
-      setIsDownloading(true);
-      setDownloadProgress(0);
-      setError(null);
-
-      const success = await downloadModel(selectedModelId, (progress) => {
-        setDownloadProgress(progress);
-      });
-
-      if (success) {
-        setDownloadedModels(prev => [...prev, selectedModelId]);
-        Alert.alert('Success', `Model ${MODELS[selectedModelId].name} downloaded successfully!`);
-      } else {
-        setError(`Failed to download model ${MODELS[selectedModelId].name}. Please try again.`);
-      }
-    } catch (err) {
-      console.error('Error downloading model:', err);
-      setError('Error downloading model. Please try again.');
-    } finally {
-      setIsDownloading(false);
-    }
+  const handleStop = async () => {
+    if (currentSound) { await currentSound.stopAsync(); await currentSound.unloadAsync(); setCurrentSound(null); }
+    setIsSpeaking(false);
   };
 
-  const deleteSelectedModel = async (modelId: string) => {
-    try {
-      // Don't delete the currently loaded model
-      if (modelId === currentModelId) {
-        Alert.alert('Cannot Delete', 'Cannot delete the currently loaded model. Please load a different model first.');
-        return;
-      }
-
-      const success = await deleteModel(modelId);
-      
-      if (success) {
-        setDownloadedModels(prev => prev.filter(id => id !== modelId));
-        Alert.alert('Success', `Model ${MODELS[modelId].name} deleted successfully!`);
-      } else {
-        setError(`Failed to delete model ${MODELS[modelId].name}. Please try again.`);
-      }
-    } catch (err) {
-      console.error('Error deleting model:', err);
-      setError('Error deleting model. Please try again.');
-    }
-  };
-
-  const downloadVoice = async () => {
-    if (downloadedVoices.has(selectedVoice)) {
-      Alert.alert('Voice already downloaded', `The voice "${VOICES[selectedVoice].name}" is already installed on your device.`);
-      return;
-    }
-
-    try {
-      setIsVoiceDownloading(true);
-      setError(null);
-      
-      const success = await KokoroOnnx.downloadVoice(selectedVoice);
-      
-      if (success) {
-        setDownloadedVoices(prev => new Set([...prev, selectedVoice]));
-        Alert.alert('Success', `Voice "${VOICES[selectedVoice].name}" downloaded successfully!`);
-      } else {
-        setError(`Failed to download voice "${VOICES[selectedVoice].name}". Please try again.`);
-      }
-    } catch (err) {
-      console.error('Error downloading voice:', err);
-      setError('Error downloading voice. Please try again.');
-    } finally {
-      setIsVoiceDownloading(false);
-    }
-  };
-
-  const initializeModel = async (modelId: string) => {
-    try {
-      setIsModelLoading(true);
-      setLoadingMessage(`Initializing ${MODELS[modelId].name} model...`);
-      
-      const success = await KokoroOnnx.loadModel(modelId);
-      
-      if (success) {
-        setIsModelInitialized(true);
-        setCurrentModelId(modelId);
-        setLoadingMessage('Model initialized successfully!');
-      } else {
-        setError(`Failed to initialize model ${MODELS[modelId].name}`);
-      }
-    } catch (err) {
-      console.error('Error initializing model:', err);
-      setError('Error initializing model. Please try again.');
-    } finally {
-      setIsModelLoading(false);
-    }
-  };
-
-  const generateSpeech = async () => {
-    if (!isModelInitialized) {
-      Alert.alert('Model not initialized', 'Please wait for the model to initialize or download it first.');
-      return;
-    }
-
-    if (!downloadedVoices.has(selectedVoice)) {
-      Alert.alert('Voice not downloaded', `Please download the "${VOICES[selectedVoice].name}" voice first.`);
-      return;
-    }
-
-    try {
-      setIsGeneratingAudio(true);
-      setError(null);
-      
-      // Stop any existing streaming audio
-      if (sound) {
-        await sound.unloadAsync();
-        setSound(null);
-      }
-      
-      setIsStreaming(true);
-      setStreamProgress(0);
-      setTokensPerSecond(0);
-      setTimeToFirstToken(0);
-      setStreamingPhonemes("");
-      
-      // Generate and stream audio
-      const result = await KokoroOnnx.streamAudio(
-        text,
-        selectedVoice,
-        speed,
-        (status) => {
-          setStreamProgress(status.progress);
-          setTokensPerSecond(status.tokensPerSecond);
-          setStreamPosition(status.position);
-          setStreamDuration(status.duration);
-          setStreamingPhonemes(status.phonemes);
-        }
-      );
-      
-      // Update initial metrics
-      setTokensPerSecond(result.tokensPerSecond);
-      setTimeToFirstToken(result.timeToFirstToken);
-      
-    } catch (err) {
-      console.error('Error generating speech:', err);
-      setError('Error generating speech. Please try again.');
-    } finally {
-      setIsGeneratingAudio(false);
-    }
-  };
-
-  const playSound = async () => {
-    if (!sound) {
-      Alert.alert('No audio', 'Please generate audio first.');
-      return;
-    }
-
-    try {
-      // Get sound status
-      const status = await sound.getStatusAsync();
-      
-      if (status.isLoaded) {
-        if (status.isPlaying) {
-          await sound.pauseAsync();
-        } else {
-          await sound.playAsync();
-        }
-      } else {
-        Alert.alert('Audio not loaded', 'Please generate audio first.');
-      }
-    } catch (err) {
-      console.error('Error playing sound:', err);
-      setError('Error playing sound. Please try again.');
-    }
-  };
-
-  const stopSound = async () => {
-    if (!sound) {
-      return;
-    }
-
-    try {
-      await sound.stopAsync();
-      await sound.setPositionAsync(0);
-    } catch (err) {
-      console.error('Error stopping sound:', err);
-      setError('Error stopping sound. Please try again.');
-    }
-  };
-
-  const renderModelItem = ({ item }: { item: string }) => {
-    const model = MODELS[item];
-    const isDownloaded = downloadedModels.includes(item);
-    const isSelected = item === selectedModelId;
-    const isLoaded = item === currentModelId;
-    
+  if (!isModelReady) {
     return (
-      <View style={[
-        styles.modelItem, 
-        isSelected && styles.selectedModelItem,
-        isLoaded && styles.loadedModelItem
-      ]}>
-        <TouchableOpacity 
-          style={styles.modelItemContent}
-          onPress={() => {
-            setSelectedModelId(item);
-            if (isDownloaded && !isLoaded) {
-              setShowModelSelector(false);
-              initializeModel(item);
-            }
-          }}
-        >
-          <View style={styles.modelItemHeader}>
-            <Text style={styles.modelName}>{model.name}</Text>
-            <Text style={styles.modelSize}>{model.size}</Text>
-          </View>
-          <Text style={styles.modelDescription}>{model.description}</Text>
-          <View style={styles.modelItemFooter}>
-            {isDownloaded ? (
-              <>
-                <Text style={styles.modelStatus}>
-                  {isLoaded ? '✓ Currently Loaded' : '✓ Downloaded'}
-                </Text>
-                {!isLoaded && (
-                  <TouchableOpacity 
-                    style={styles.deleteButton}
-                    onPress={() => deleteSelectedModel(item)}
-                  >
-                    <Text style={styles.deleteButtonText}>Delete</Text>
-                  </TouchableOpacity>
-                )}
-              </>
-            ) : (
-              <TouchableOpacity 
-                style={styles.downloadButton}
-                onPress={() => {
-                  setShowModelSelector(false);
-                  downloadSelectedModel();
-                }}
-              >
-                <Text style={styles.downloadButtonText}>Download</Text>
-              </TouchableOpacity>
-            )}
-          </View>
-        </TouchableOpacity>
-      </View>
-    );
-  };
-
-  const SpeedSelector = () => (
-    <View style={styles.speedSelectorContainer}>
-      <View style={styles.speedControls}>
-        <TouchableOpacity 
-          style={styles.speedButton}
-          onPress={() => setSpeed(Math.max(0.5, speed - 0.1))}
-          disabled={speed <= 0.5}
-        >
-          <Text style={styles.speedButtonText}>-</Text>
-        </TouchableOpacity>
-        
-        <View style={styles.speedValueContainer}>
-          <Text style={styles.speedValue}>{speed.toFixed(1)}x</Text>
+      <SafeAreaView style={s.container}>
+        <StatusBar style="light" />
+        <View style={s.loadingContainer}>
+          <Text style={s.logo}>ECHOLIBRIUM</Text>
+          <Text style={s.tagline}>Your notifications, alive.</Text>
+          {isDownloading ? (
+            <>
+              <ActivityIndicator size="large" color="#7B68EE" style={{ marginTop: 40 }} />
+              <Text style={s.statusText}>{statusMessage}</Text>
+              <View style={s.progressBar}>
+                <View style={[s.progressFill, { width: `${downloadProgress * 100}%` }]} />
+              </View>
+            </>
+          ) : (
+            <TouchableOpacity style={s.downloadBtn} onPress={downloadAndInit}>
+              <Text style={s.downloadBtnText}>{statusMessage}</Text>
+            </TouchableOpacity>
+          )}
         </View>
-        
-        <TouchableOpacity 
-          style={styles.speedButton}
-          onPress={() => setSpeed(Math.min(2.0, speed + 0.1))}
-          disabled={speed >= 2.0}
-        >
-          <Text style={styles.speedButtonText}>+</Text>
-        </TouchableOpacity>
-      </View>
-    </View>
-  );
+      </SafeAreaView>
+    );
+  }
+
+  const moodKey = moodLabel.split(' ')[1] || 'neutral';
 
   return (
-    <SafeAreaView style={styles.container}>
-      <KeyboardAvoidingView 
-        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
-        style={styles.keyboardAvoidingView}
-      >
-        <ScrollView contentContainerStyle={styles.scrollView}>
-        <StatusBar style="auto" />
-        
-        <View style={styles.header}>
-          <Text style={styles.title}>Kokoro TTS Demo</Text>
-            <Text style={styles.subtitle}>Text-to-Speech with ONNX Runtime</Text>
+    <SafeAreaView style={s.container}>
+      <StatusBar style="light" />
+      <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent}>
+        <Text style={s.logo}>ECHOLIBRIUM</Text>
+
+        <TouchableOpacity style={s.voiceCard} onPress={() => setShowVoicePicker(true)}>
+          <View>
+            <Text style={s.voiceName}>{currentVoice.name}</Text>
+            <Text style={s.voicePersonality}>{currentVoice.personality.type} personality</Text>
           </View>
-          
-          {error && (
-            <View style={styles.errorContainer}>
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
-          )}
-          
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Model</Text>
-            <View style={styles.modelSection}>
-              <TouchableOpacity 
-                style={styles.modelSelector}
-                onPress={() => setShowModelSelector(true)}
-              >
-                <Text style={styles.modelSelectorText}>
-                  {currentModelId ? MODELS[currentModelId].name : 'Select Model'}
-                </Text>
-                <Text style={styles.modelSelectorSubtext}>
-                  {currentModelId ? MODELS[currentModelId].size : 'No model loaded'}
-                </Text>
-              </TouchableOpacity>
-              
-              {!isModelInitialized && downloadedModels.includes(selectedModelId) && (
-                <TouchableOpacity 
-                  style={styles.initButton}
-                  onPress={() => initializeModel(selectedModelId)}
-                  disabled={isModelLoading}
-                >
-                  <Text style={styles.buttonText}>Initialize</Text>
-                </TouchableOpacity>
-              )}
-              
-              {downloadedModels.length === 0 && (
-                <TouchableOpacity 
-                  style={styles.downloadButton}
-                  onPress={downloadSelectedModel}
-                  disabled={isDownloading}
-                >
-                  <Text style={styles.buttonText}>
-                    {isDownloading ? 'Downloading...' : 'Download Model'}
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-            
-            {isDownloading && (
-              <View style={styles.progressContainer}>
-                <View style={[styles.progressBar, { width: `${downloadProgress * 100}%` }]} />
-                <Text style={styles.progressText}>{Math.round(downloadProgress * 100)}%</Text>
-              </View>
-            )}
-            
-            {isModelLoading && (
-              <View style={styles.loadingContainer}>
-                <ActivityIndicator size="small" color="#007AFF" />
-                <Text style={styles.loadingText}>{loadingMessage}</Text>
-              </View>
-            )}
+          <Text style={s.arrow}>▼</Text>
+        </TouchableOpacity>
+
+        <Text style={s.label}>Notification text</Text>
+        <TextInput style={s.input} value={text} onChangeText={setText}
+          multiline placeholder="Type or paste a notification..." placeholderTextColor="#666" />
+
+        <View style={s.moodRow}>
+          <View style={[s.moodBadge, { backgroundColor: MOOD_COLORS[moodKey] || '#666' }]}>
+            <Text style={s.moodText}>{moodLabel}</Text>
           </View>
-          
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Voice</Text>
-            <View style={styles.voiceSelector}>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-                {availableVoices.map((voiceId) => (
-                  <TouchableOpacity
-                    key={voiceId}
-                    style={[
-                      styles.voiceItem,
-                      selectedVoice === voiceId && styles.selectedVoiceItem,
-                      !downloadedVoices.has(voiceId) && styles.undownloadedVoiceItem
-                    ]}
-                    onPress={() => setSelectedVoice(voiceId)}
-                  >
-                    <Text style={styles.voiceName}>{VOICES[voiceId].name}</Text>
-                    <Text style={styles.voiceGender}>{VOICES[voiceId].gender}</Text>
-                    {!downloadedVoices.has(voiceId) && (
-                      <Text style={styles.downloadIndicator}>↓</Text>
-                    )}
-                  </TouchableOpacity>
-                ))}
-              </ScrollView>
-            </View>
-            
-            {!downloadedVoices.has(selectedVoice) && (
-              <TouchableOpacity
-                style={styles.downloadButton}
-                onPress={downloadVoice}
-                disabled={isVoiceDownloading}
-              >
-                <Text style={styles.buttonText}>
-                  {isVoiceDownloading ? 'Downloading...' : `Download ${VOICES[selectedVoice].name} Voice`}
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
-          
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Speed</Text>
-            <SpeedSelector />
-          </View>
-          
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Text</Text>
-            <TextInput
-              style={styles.textInput}
-              multiline
-              value={text}
-              onChangeText={setText}
-              placeholder="Enter text to convert to speech"
-            />
         </View>
-    
-          
-          <View style={styles.buttonContainer}>
-            <View style={styles.generateButtonContainer}>
-              <TouchableOpacity
-                style={[styles.button, styles.generateButton]}
-                onPress={generateSpeech}
-                disabled={isGeneratingAudio || !isModelInitialized || !downloadedVoices.has(selectedVoice)}
-              >
-                <Text style={styles.buttonText}>
-                  {isGeneratingAudio ? 'Generating...' : 'Generate Speech'}
-                </Text>
-              </TouchableOpacity>
-              
-              {sound && (
-                <View style={styles.playbackControls}>
-                  <TouchableOpacity
-                    style={styles.iconButton}
-                    onPress={playSound}
-                  >
-                    <Text style={styles.iconButtonText}>▶️</Text>
-                  </TouchableOpacity>
-                  
-                  <TouchableOpacity
-                    style={styles.iconButton}
-                    onPress={stopSound}
-                  >
-                    <Text style={styles.iconButtonText}>⏹️</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-            </View>
+
+        {processedText !== text && processedText.length > 0 && (
+          <View style={s.preview}>
+            <Text style={s.previewLabel}>Voice will say:</Text>
+            <Text style={s.previewText}>"{processedText}"</Text>
           </View>
-        </ScrollView>
-     </KeyboardAvoidingView>
-      
-      <Modal
-        visible={showModelSelector}
-        animationType="slide"
-        transparent={true}
-        onRequestClose={() => setShowModelSelector(false)}
-      >
-        <View style={styles.modalContainer}>
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Model</Text>
-              <TouchableOpacity onPress={() => setShowModelSelector(false)}>
-                <Text style={styles.closeButton}>Close</Text>
-              </TouchableOpacity>
-            </View>
-            
-            <FlatList
-              data={Object.keys(MODELS)}
-              renderItem={renderModelItem}
-              keyExtractor={(item) => item}
-              contentContainerStyle={styles.modelList}
-            />
+        )}
+
+        <TouchableOpacity style={[s.speakBtn, isSpeaking && s.speakBtnStop]} onPress={isSpeaking ? handleStop : handleSpeak}>
+          <Text style={s.speakBtnText}>{isSpeaking ? '■  STOP' : '▶  SPEAK'}</Text>
+        </TouchableOpacity>
+
+        {lastStats ? <Text style={s.stats}>{lastStats}</Text> : null}
+
+        <TouchableOpacity style={s.designerToggle} onPress={() => setShowDesigner(!showDesigner)}>
+          <Text style={s.designerToggleText}>{showDesigner ? '▲ Hide Voice Designer' : '▼ Voice Designer'}</Text>
+        </TouchableOpacity>
+
+        {showDesigner && (
+          <View style={s.designerPanel}>
+            <SRow label="Pitch" value={pitchShift} min={-6} max={6} step={0.5} display={`${pitchShift > 0 ? '+' : ''}${pitchShift}st`} onChange={setPitchShift} />
+            <SRow label="Speed" value={speed} min={0.5} max={2.0} step={0.05} display={`${speed.toFixed(2)}x`} onChange={setSpeed} />
+            <SRow label="Breathiness" value={breathiness} min={0} max={0.5} step={0.05} display={`${Math.round(breathiness * 100)}%`} onChange={setBreathiness} />
+            <SRow label="Warmth" value={warmth} min={-1} max={1} step={0.1} display={warmth > 0 ? `+${warmth.toFixed(1)}` : warmth.toFixed(1)} onChange={setWarmth} />
+            <SRow label="Presence" value={presence} min={-1} max={1} step={0.1} display={presence > 0 ? `+${presence.toFixed(1)}` : presence.toFixed(1)} onChange={setPresence} />
+            <TouchableOpacity style={s.resetBtn} onPress={() => { setPitchShift(0); setBreathiness(0); setWarmth(0); setPresence(0); setSpeed(1.0); }}>
+              <Text style={s.resetBtnText}>Reset All</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <Text style={s.label}>Try these</Text>
+        {TESTS.map((n, i) => (
+          <TouchableOpacity key={i} style={s.testRow} onPress={() => setText(n.text)}>
+            <Text style={s.testEmoji}>{n.emoji}</Text>
+            <Text style={s.testText} numberOfLines={2}>{n.text}</Text>
+          </TouchableOpacity>
+        ))}
+        <View style={{ height: 60 }} />
+      </ScrollView>
+
+      <Modal visible={showVoicePicker} animationType="slide" transparent>
+        <View style={s.modalOverlay}>
+          <View style={s.modalContent}>
+            <Text style={s.modalTitle}>Choose Voice</Text>
+            <FlatList data={PRESET_VOICES} keyExtractor={(_: any, i: number) => i.toString()}
+              renderItem={({ item, index }: { item: VoiceProfile; index: number }) => (
+                <TouchableOpacity style={[s.voiceOpt, index === selectedPreset && s.voiceOptSel]}
+                  onPress={() => selectPreset(index)}>
+                  <Text style={s.voiceOptName}>{item.name}</Text>
+                  <Text style={s.voiceOptDetail}>{item.personality.type} · {item.kokoroVoiceId}</Text>
+                </TouchableOpacity>
+              )} />
+            <TouchableOpacity style={s.modalClose} onPress={() => setShowVoicePicker(false)}>
+              <Text style={s.modalCloseText}>Close</Text>
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>
@@ -587,376 +249,79 @@ export default function App() {
   );
 }
 
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f5f5f7',
-  },
-  keyboardAvoidingView: {
-    flex: 1,
-  },
-  scrollView: {
-    padding: 20,
-  },
-  header: {
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  title: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#1c1c1e',
-  },
-  subtitle: {
-    fontSize: 16,
-    color: '#636366',
-    marginTop: 5,
-  },
-  section: {
-    marginBottom: 20,
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    padding: 15,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.1,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  sectionTitle: {
-    fontSize: 18,
-    fontWeight: '600',
-    marginBottom: 10,
-    color: '#1c1c1e',
-  },
-  modelSection: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  modelSelector: {
-    flex: 1,
-    padding: 10,
-    backgroundColor: '#f2f2f7',
-    borderRadius: 8,
-    marginRight: 10,
-  },
-  modelSelectorText: {
-    fontSize: 16,
-    fontWeight: '500',
-    color: '#007AFF',
-  },
-  modelSelectorSubtext: {
-    fontSize: 12,
-    color: '#8e8e93',
-    marginTop: 2,
-  },
-  initButton: {
-    backgroundColor: '#34C759',
-    paddingVertical: 10,
-    paddingHorizontal: 15,
-    borderRadius: 8,
-  },
-  downloadButton: {
-    backgroundColor: '#007AFF',
-    paddingVertical: 10,
-    paddingHorizontal: 15,
-    borderRadius: 8,
-  },
-  buttonText: {
-    color: '#ffffff',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  progressContainer: {
-    marginTop: 10,
-    height: 20,
-    backgroundColor: '#e5e5ea',
-    borderRadius: 10,
-    overflow: 'hidden',
-  },
-  progressBar: {
-    height: '100%',
-    backgroundColor: '#34C759',
-  },
-  progressText: {
-    position: 'absolute',
-    width: '100%',
-    textAlign: 'center',
-    color: '#000',
-    fontWeight: '600',
-    fontSize: 12,
-    lineHeight: 20,
-  },
-  loadingContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 10,
-  },
-  loadingText: {
-    marginLeft: 10,
-    color: '#636366',
-    fontSize: 14,
-  },
-  voiceSelector: {
-    marginBottom: 10,
-  },
-  voiceItem: {
-    padding: 10,
-    backgroundColor: '#f2f2f7',
-    borderRadius: 8,
-    marginRight: 10,
-    minWidth: 80,
-    alignItems: 'center',
-  },
-  selectedVoiceItem: {
-    backgroundColor: '#d1e7ff',
-    borderColor: '#007AFF',
-    borderWidth: 1,
-  },
-  undownloadedVoiceItem: {
-    opacity: 0.7,
-  },
-  voiceName: {
-    fontWeight: '600',
-    fontSize: 14,
-    color: '#1c1c1e',
-  },
-  voiceGender: {
-    fontSize: 12,
-    color: '#636366',
-    marginTop: 2,
-  },
-  downloadIndicator: {
-    fontSize: 16,
-    color: '#007AFF',
-    marginTop: 2,
-  },
-  speedSelectorContainer: {
-    padding: 10,
-  },
-  speedControls: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  speedButton: {
-    backgroundColor: '#007AFF',
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  speedButtonText: {
-    color: '#ffffff',
-    fontSize: 24,
-    fontWeight: 'bold',
-  },
-  speedValueContainer: {
-    paddingHorizontal: 20,
-    minWidth: 80,
-    alignItems: 'center',
-  },
-  speedValue: {
-    fontSize: 18,
-    fontWeight: '600',
-    color: '#1c1c1e',
-  },
-  streamingInfo: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 10,
-  },
-  streamingMetric: {
-    fontSize: 14,
-    color: '#636366',
-  },
-  streamProgressBar: {
-    height: 4,
-    backgroundColor: '#e5e5ea',
-    borderRadius: 2,
-    overflow: 'hidden',
-  },
-  streamProgress: {
-    height: '100%',
-    backgroundColor: '#34C759',
-  },
-  errorContainer: {
-    backgroundColor: '#ffdddd',
-    padding: 10,
-    borderRadius: 8,
-    marginBottom: 20,
-    borderColor: '#ff6b6b',
-    borderWidth: 1,
-  },
-  errorText: {
-    color: '#d63031',
-    fontSize: 14,
-  },
-  modalContainer: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'flex-end',
-  },
-  modalContent: {
-    backgroundColor: '#ffffff',
-    borderTopLeftRadius: 20,
-    borderTopRightRadius: 20,
-    maxHeight: '80%',
-  },
-  modalHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 15,
-    borderBottomWidth: 1,
-    borderBottomColor: '#e5e5ea',
-  },
-  modalTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#1c1c1e',
-  },
-  closeButton: {
-    fontSize: 16,
-    color: '#007AFF',
-  },
-  modelList: {
-    padding: 15,
-  },
-  modelItem: {
-    backgroundColor: '#f2f2f7',
-    borderRadius: 12,
-    marginBottom: 10,
-    overflow: 'hidden',
-  },
-  selectedModelItem: {
-    borderColor: '#007AFF',
-    borderWidth: 2,
-  },
-  loadedModelItem: {
-    backgroundColor: '#d1e7ff',
-  },
-  modelItemContent: {
-    padding: 15,
-  },
-  modelItemHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 5,
-  },
-  modelName: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#1c1c1e',
-  },
-  modelSize: {
-    fontSize: 14,
-    color: '#636366',
-  },
-  modelDescription: {
-    fontSize: 14,
-    color: '#636366',
-    marginBottom: 10,
-  },
-  modelItemFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  modelStatus: {
-    fontSize: 14,
-    color: '#34C759',
-    fontWeight: '500',
-  },
-  deleteButton: {
-    backgroundColor: '#FF3B30',
-    paddingVertical: 5,
-    paddingHorizontal: 10,
-    borderRadius: 5,
-  },
-  deleteButtonText: {
-    color: '#ffffff',
-    fontWeight: '600',
-    fontSize: 12,
-  },
-  downloadButtonText: {
-    color: '#ffffff',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  buttonContainer: {
-    marginBottom: 20,
-  },
-  generateButtonContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  button: {
-    flex: 1,
-    backgroundColor: '#007AFF',
-    paddingVertical: 15,
-    borderRadius: 10,
-    alignItems: 'center',
-  },
-  generateButton: {
-    backgroundColor: '#FF2D55',
-  },
-  playbackControls: {
-    flexDirection: 'row',
-    marginLeft: 10,
-  },
-  iconButton: {
-    width: 50,
-    height: 50,
-    borderRadius: 25,
-    backgroundColor: '#f2f2f7',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 5,
-  },
-  iconButtonText: {
-    fontSize: 24,
-  },
-  streamingMetricsContainer: {
-    marginBottom: 10,
-  },
-  streamingMetricRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 4,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f0f0f0',
-  },
-  streamingMetricLabel: {
-    fontSize: 14,
-    color: '#636366',
-    fontWeight: '500',
-  },
-  streamingMetricValue: {
-    fontSize: 14,
-    color: '#1c1c1e',
-    fontWeight: '600',
-  },
-  phonemesContainer: {
-    marginTop: 10,
-    padding: 10,
-    backgroundColor: '#f2f2f7',
-    borderRadius: 8,
-  },
-  phonemesLabel: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#636366',
-    marginBottom: 5,
-  },
-  phonemesText: {
-    fontSize: 14,
-    color: '#1c1c1e',
-    fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
-  },
-}); 
+function SRow({ label, value, min, max, step, display, onChange }:
+  { label: string; value: number; min: number; max: number; step: number; display: string; onChange: (v: number) => void }) {
+  return (
+    <View style={s.sliderRow}>
+      <View style={s.sliderHeader}>
+        <Text style={s.sliderLabel}>{label}</Text>
+        <Text style={s.sliderValue}>{display}</Text>
+      </View>
+      <Slider style={s.slider} value={value} minimumValue={min} maximumValue={max} step={step}
+        onValueChange={onChange} minimumTrackTintColor="#7B68EE" maximumTrackTintColor="#333" thumbTintColor="#7B68EE" />
+    </View>
+  );
+}
+
+const TESTS = [
+  { emoji: '🎉', text: "You just got accepted! Congratulations! 🎉" },
+  { emoji: '🚨', text: "URGENT: Your flight departs in 45 minutes. Gate B7." },
+  { emoji: '💛', text: "Hey, just thinking of you. Hope you're having a good day ❤️" },
+  { emoji: '😢', text: "Unfortunately, your application has been rejected. We're sorry." },
+  { emoji: '📧', text: "Reminder: Quarterly report due by 5 PM today." },
+  { emoji: '😎', text: "lol did you see that video? im dying 😂😂" },
+  { emoji: '📦', text: "Your package has been delivered to front door." },
+  { emoji: '🏦', text: "Payment of $2,847.50 received. Current balance: $12,340.00" },
+];
+
+const s = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#0D0D0F' },
+  scroll: { flex: 1 },
+  scrollContent: { padding: 20, paddingTop: 50 },
+  logo: { fontSize: 28, fontWeight: '800', color: '#7B68EE', letterSpacing: 4, textAlign: 'center', marginBottom: 4 },
+  tagline: { fontSize: 14, color: '#666', textAlign: 'center', marginBottom: 20 },
+  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 40 },
+  statusText: { color: '#888', marginTop: 16, fontSize: 14 },
+  progressBar: { width: '80%', height: 4, backgroundColor: '#222', borderRadius: 2, marginTop: 12, overflow: 'hidden' },
+  progressFill: { height: '100%', backgroundColor: '#7B68EE', borderRadius: 2 },
+  downloadBtn: { marginTop: 40, backgroundColor: '#7B68EE', paddingHorizontal: 32, paddingVertical: 16, borderRadius: 12 },
+  downloadBtnText: { color: '#FFF', fontSize: 16, fontWeight: '600' },
+  voiceCard: { backgroundColor: '#1A1A1E', borderRadius: 12, padding: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20, borderWidth: 1, borderColor: '#2A2A2E' },
+  voiceName: { color: '#FFF', fontSize: 18, fontWeight: '700' },
+  voicePersonality: { color: '#7B68EE', fontSize: 13, marginTop: 2 },
+  arrow: { color: '#666', fontSize: 16 },
+  label: { color: '#666', fontSize: 12, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 1, marginBottom: 8, marginTop: 20 },
+  input: { backgroundColor: '#1A1A1E', borderRadius: 12, padding: 16, color: '#FFF', fontSize: 16, minHeight: 80, textAlignVertical: 'top', borderWidth: 1, borderColor: '#2A2A2E' },
+  moodRow: { flexDirection: 'row', marginTop: 12, marginBottom: 8 },
+  moodBadge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 20 },
+  moodText: { color: '#000', fontSize: 13, fontWeight: '700' },
+  preview: { backgroundColor: '#1A1A1E', borderRadius: 10, padding: 12, borderLeftWidth: 3, borderLeftColor: '#7B68EE', marginBottom: 8 },
+  previewLabel: { color: '#666', fontSize: 11, marginBottom: 4 },
+  previewText: { color: '#CCC', fontSize: 14, fontStyle: 'italic' },
+  speakBtn: { backgroundColor: '#7B68EE', borderRadius: 16, paddingVertical: 18, alignItems: 'center', marginTop: 12 },
+  speakBtnStop: { backgroundColor: '#FF4444' },
+  speakBtnText: { color: '#FFF', fontSize: 18, fontWeight: '800', letterSpacing: 2 },
+  stats: { color: '#555', fontSize: 11, textAlign: 'center', marginTop: 8 },
+  designerToggle: { marginTop: 24, paddingVertical: 12, borderTopWidth: 1, borderTopColor: '#1A1A1E' },
+  designerToggleText: { color: '#7B68EE', fontSize: 14, fontWeight: '600', textAlign: 'center' },
+  designerPanel: { backgroundColor: '#1A1A1E', borderRadius: 12, padding: 16, marginTop: 8 },
+  sliderRow: { marginBottom: 16 },
+  sliderHeader: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 },
+  sliderLabel: { color: '#AAA', fontSize: 13, fontWeight: '600' },
+  sliderValue: { color: '#7B68EE', fontSize: 13, fontWeight: '700' },
+  slider: { width: '100%', height: 36 },
+  resetBtn: { marginTop: 8, alignItems: 'center', paddingVertical: 10, borderTopWidth: 1, borderTopColor: '#2A2A2E' },
+  resetBtnText: { color: '#666', fontSize: 13 },
+  testRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#1A1A1E', borderRadius: 10, padding: 12, marginBottom: 8 },
+  testEmoji: { fontSize: 24, marginRight: 12 },
+  testText: { color: '#CCC', fontSize: 14, flex: 1 },
+  modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.85)', justifyContent: 'flex-end' },
+  modalContent: { backgroundColor: '#1A1A1E', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, maxHeight: '70%' },
+  modalTitle: { color: '#FFF', fontSize: 20, fontWeight: '700', marginBottom: 16, textAlign: 'center' },
+  voiceOpt: { padding: 16, borderRadius: 10, marginBottom: 8, backgroundColor: '#0D0D0F' },
+  voiceOptSel: { borderWidth: 2, borderColor: '#7B68EE' },
+  voiceOptName: { color: '#FFF', fontSize: 16, fontWeight: '600' },
+  voiceOptDetail: { color: '#666', fontSize: 12, marginTop: 2 },
+  modalClose: { marginTop: 12, paddingVertical: 14, alignItems: 'center' },
+  modalCloseText: { color: '#7B68EE', fontSize: 16, fontWeight: '600' },
+});

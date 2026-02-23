@@ -497,6 +497,66 @@ class KokoroOnnx {
    * @param {function} onProgress Callback for streaming progress updates
    * @returns {Promise<void>}
    */
+
+  // ══ ECHOLIBRIUM: Raw synthesis for DSP post-processing ══
+
+  async synthesizeRaw(text, voiceId, speed = 1.0, customStyleData = null) {
+    if (!this.isOnnxAvailable) {
+      throw new Error('ONNX Runtime is not available on this platform');
+    }
+    if (!this.isModelLoaded) {
+      throw new Error('Model not loaded. Call loadModel() first.');
+    }
+    try {
+      await this.downloadVoice(voiceId);
+      const tokens = this.tokenize(text);
+      const numTokens = Math.min(Math.max(tokens.length - 2, 0), 509);
+      let styleData;
+      if (customStyleData) {
+        const offset = numTokens * STYLE_DIM;
+        styleData = customStyleData.slice(offset, offset + STYLE_DIM);
+      } else {
+        const voiceData = await getVoiceData(voiceId);
+        const offset = numTokens * STYLE_DIM;
+        styleData = voiceData.slice(offset, offset + STYLE_DIM);
+      }
+      const inputs = {};
+      try {
+        inputs['input_ids'] = new Tensor('int64', new Int32Array(tokens), [1, tokens.length]);
+      } catch (error) {
+        inputs['input_ids'] = new Tensor('int64', tokens, [1, tokens.length]);
+      }
+      inputs['style'] = new Tensor('float32', new Float32Array(styleData), [1, STYLE_DIM]);
+      inputs['speed'] = new Tensor('float32', new Float32Array([speed]), [1]);
+      const inferenceStartTime = Date.now();
+      const outputs = await this.session.run(inputs);
+      const inferenceTimeSeconds = (Date.now() - inferenceStartTime) / 1000;
+      const tokensPerSecond = inferenceTimeSeconds > 0 ? numTokens / inferenceTimeSeconds : 0;
+      if (!outputs || !outputs['waveform'] || !outputs['waveform'].data) {
+        throw new Error('Invalid output from model inference');
+      }
+      const waveform = new Float32Array(outputs['waveform'].data);
+      return { waveform, sampleRate: SAMPLE_RATE, tokensPerSecond };
+    } catch (error) {
+      console.error('Error in synthesizeRaw:', error);
+      throw error;
+    }
+  }
+
+  async playProcessedAudio(processedWaveform) {
+    try {
+      const audioUri = await this._floatArrayToAudioFile(processedWaveform);
+      const { sound } = await Audio.Sound.createAsync(
+        { uri: audioUri },
+        { shouldPlay: true }
+      );
+      return sound;
+    } catch (error) {
+      console.error('Error playing processed audio:', error);
+      throw error;
+    }
+  }
+
   async streamAudio(text, voiceId = 'af_heart', speed = 1.0, onProgress = null) {
     if (this.isStreaming) {
       await this.stopStreaming();
